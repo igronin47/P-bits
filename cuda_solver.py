@@ -117,6 +117,7 @@ from __future__ import annotations
 
 import time
 import numpy as np
+import warnings
 
 
 # ---------------------------------------------------------------------------
@@ -130,10 +131,20 @@ try:
     import pycuda.gpuarray as gpuarray
     _BACKEND = "cuda"
 except Exception:  # pragma: no cover
+    warnings.warn(
+        "PyCUDA not available -- 'cuda' backend disabled.  "
+        "Install pycuda:  pip install pycuda",
+        UserWarning,
+    )
     try:
         import cupy as cp  # noqa: F401
         _BACKEND = "cupy"
     except Exception:
+        warnings.warn(
+            "CuPy not available -- 'cupy' backend disabled.  "
+            "Install cupy-cuda12x:  pip install cupy-cuda12x",
+            UserWarning,
+        )
         _BACKEND = "numpy"
 
 
@@ -351,6 +362,35 @@ class CudaSolver:
         if self.backend not in ("cuda", "cupy", "numpy"):
             raise ValueError(f"Unknown backend: {self.backend}")
         self.last_time = None
+
+        # Warn if user requested a GPU backend that isn't available, and
+        # fall back to whatever is actually installed.
+        if backend is not None and backend != _BACKEND:
+            if _BACKEND == "numpy":
+                warnings.warn(
+                    f"Backend '{backend}' requested but no GPU libraries found.  "
+                    f"Falling back to 'numpy'.  "
+                    f"Install pycuda (pip install pycuda) or cupy-cuda12x "
+                    f"(pip install cupy-cuda12x) to enable GPU acceleration.",
+                    UserWarning,
+                )
+                self.backend = "numpy"
+            elif _BACKEND == "cupy" and backend == "cuda":
+                warnings.warn(
+                    f"Backend 'cuda' requested but PyCUDA is not installed.  "
+                    f"Falling back to 'cupy'.  "
+                    f"Install pycuda:  pip install pycuda",
+                    UserWarning,
+                )
+                self.backend = "cupy"
+            elif _BACKEND == "cuda" and backend == "cupy":
+                warnings.warn(
+                    f"Backend 'cupy' requested but CuPy is not installed.  "
+                    f"Falling back to 'cuda'.  "
+                    f"Install cupy-cuda12x:  pip install cupy-cuda12x",
+                    UserWarning,
+                )
+                self.backend = "cuda"
 
         if self.backend == "cuda":
             mod = SourceModule(_CUDA_SRC, no_extern_c=True,
