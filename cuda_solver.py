@@ -11,30 +11,106 @@ to the accompanying paper:
    magnitude headroom over the single-threaded Python loop in the original
    IBM code.
 2. Three simulated-annealing variants in one kernel:
+
      * ``sequential`` - classical Gibbs sampling (one p-bit per step).
        Guaranteed to converge to the exact Boltzmann distribution; kept for
        correctness testing and for compatibility with small IBM/p-kit gates.
-     * ``psa``        - parallel p-bit simulated annealing (Camsari/Datta).
-     * ``tapsa``      - time-averaged pSA (Onizawa & Hanyu, 2024).
-     * ``spsa``       - stalled pSA (Onizawa & Hanyu, 2024).
+
+     * ``psa``  - parallel p-bit simulated annealing (Camsari/Datta).
+
+     * ``tapsa`` - time-averaged pSA (Onizawa & Hanyu, 2024).
+
+     * ``spsa``  - stalled pSA (Onizawa & Hanyu, 2024).
+
+     * ``casuda`` - CaSuDa retention dynamics.
+
 3. Device-variability modelling (timing, intensity, offset) drawn from
    per-p-bit normal distributions, matching Eq. (6)-(7) of Onizawa & Hanyu,
    "GPU-accelerated simulated annealing based on p-bits with real-world
    device-variability modeling" (2026).
 
 All paths also run on CPU (NumPy) and on GPU without a CUDA toolchain
-(CuPy), so the same code is usable for unit tests on a laptop.
+(CuPy), so the same code is usable for both production and laptop testing.
 
 Core update equation (per cycle t, per p-bit i):
 
-    I_i(t)   = i0(t) * ( h_i + sum_j J_ij * sigma_j(t) )
-    I_i'(t)  = lambda_i * ( I_i(t) + delta_i )           # intensity + offset
-    sigma_i(t+1) = sgn( r_i(t) + tanh( I_i'(t) ) )        # r in U(-1, +1)
+    I_i(t)    = i0(t) * ( h_i + sum_j J_ij * sigma_j(t) )      # local field
+    I'_i(t)   = lambda_i * ( I_i(t) + delta_i )                 # intensity + offset
+    sigma_i(t+1) = sgn( r_i(t) + tanh( I'_i(t) ) )              # r in U(-1, +1)
 
 Timing variability: each p-bit updates only on cycles that satisfy
+
     t % (nu_i + 1) == 0
+
 which reproduces the ``count_device mod nu[i] == 0`` gate in Listing 1 of the
 reference paper.
+
+================================================================================
+Architecture
+================================================================================
+
+Three backends are selectable via the ``backend`` constructor argument:
+
+    Backend   Library   Device   Notes
+    -------   -------   ------   -------------------------------------------
+    numpy     NumPy     CPU      Reference implementation.  Always available.
+                                 Uses NumPy's Generator for RNG.
+
+    cupy      CuPy      GPU      Automatic GPU kernel launches via CuPy's
+                                 ``@`` operator.  No manual CUDA code required.
+                                 Uses CuPy's ``cp.random`` for RNG.
+
+    cuda      PyCUDA    GPU      Raw CUDA C kernels compiled at runtime via
+                                 ``SourceModule``.  Uses ``curand`` for RNG.
+                                 Offers lowest-level control.
+
+All three backends are orchestrated from the same Python ``solve()`` loop:
+the caller provides a coupling matrix J and bias vector h; the solver returns
+an energy trace and a sample matrix.
+
+================================================================================
+Compute intensity per cycle
+================================================================================
+
+The dominant operation every cycle is the dense J·sigma multiply:
+
+    Step                Flops     Data touched
+    ----                ----      -------------
+    J . sigma           O(n^2)    J (n^2 floats) + sigma (n floats)
+    tanh + sign         O(n)      intermediate I (n floats)
+    RNG + threshold     O(n)      sigma (n floats)
+    energy (host)       O(n^2)    J (n^2 floats) + sigma (n floats)
+
+The J·sigma multiply is the bottleneck.  Arithmetic intensity on GPU is
+approximately 0.25 flop/byte -- memory-bound for all problem sizes.
+
+================================================================================
+Scaling characteristics
+================================================================================
+
+    n      J size      Flops/cycle   GPU behaviour
+    ----   -------     -----------   --------------------------------
+     64    16 KB          4 K        Latency-bound (kernel launch overhead)
+    256   256 KB         65 K        Occupancy-limited
+   1024     4 MB          1 M        Throughput-bound
+   4096    64 MB         16 M        Memory-cap limited (8 GB GPU = n <= 1024)
+
+================================================================================
+Usage
+================================================================================
+
+    from cuda_solver import CudaSolver
+    import numpy as np
+
+    n = 256
+    J = np.random.uniform(-1, 1, (n, n)).astype(np.float32)
+    J = 0.5 * (J + J.T)
+    J.flat[::n+1] = 0.0
+    h = np.random.uniform(-0.5, 0.5, n).astype(np.float32)
+
+    solver = CudaSolver(Nt=1000, dt=0.1667, i0=0.5,
+                        update_mode='psa', backend='numpy')
+    energies, samples = solver.solve((J, h))
 """
 
 from __future__ import annotations
